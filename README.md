@@ -65,6 +65,8 @@ Then point SparkBar at that server: `http://localhost:5555` when it runs on the 
 
 SparkBar accepts any `http://`, `https://`, `ws://`, or `wss://` base URL; HTTP maps to WS and HTTPS maps to WSS automatically.
 
+If SparkBar connects and shows **No Sparks configured**, add the unit in sparkDash. Select **This host** when sparkDash runs on the DGX Spark itself. To show the model in SparkBar, enable LLM monitoring on the API-serving unit and add the model server's port. This setup has been verified with sparkDash 2.91.0 and TensorFold.
+
 ### Scan, Bonjour, and Tailscale
 
 Click the menu bar **Scan** title to open the popover, then tap **Scan**. Enter an optional **Known host** to check one hostname or IP, and change **Probe port** if sparkDash does not use 5555. The scan shows progress and can be stopped. LAN probing covers RFC1918 `/24` networks only — it does not sweep Tailscale CGNAT.
