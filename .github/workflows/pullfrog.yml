@@ -18,11 +18,10 @@ permissions:
 jobs:
   pullfrog:
     runs-on: ubuntu-latest
-    # OIDC tokens are only needed for cloud-provider federation. The providers
-    # below are configured with static API keys, so this capability is not
-    # granted. Restore it only if you switch to a keyless provider.
+    # Pullfrog uses OIDC to mint its short-lived GitHub App installation token.
     permissions:
       contents: read
+      id-token: write
     steps:
       - name: Check out source
         uses: actions/checkout@v6
