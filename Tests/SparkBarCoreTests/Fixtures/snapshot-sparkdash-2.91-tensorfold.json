@@ -1,0 +1,53 @@
+{
+  "type": "snapshot",
+  "generatedAt": 1795850000000,
+  "refreshInterval": 1000,
+  "sparks": [
+    {
+      "id": "dgx1",
+      "name": "DGX1",
+      "kind": "spark",
+      "platform": "linux",
+      "online": true,
+      "offlineReason": null,
+      "isLocal": true,
+      "role": "standalone",
+      "llmMonitoring": true,
+      "llmPorts": [8888],
+      "metrics": {
+        "gpu": {
+          "temperature": 44,
+          "usage": 0
+        },
+        "unifiedMemory": {
+          "total": 124544,
+          "used": 91652,
+          "percentage": 74,
+          "oomRisk": "medium",
+          "bandwidth": { "current": null, "peak": 400 }
+        },
+        "llm": [
+          {
+            "port": 8888,
+            "available": true,
+            "backend": "tensorfold",
+            "modelId": "Inkling-2-Mini",
+            "modelPath": null,
+            "contextLength": 262144,
+            "generationTps": 0,
+            "prefillTps": 0,
+            "perStreamTps": null,
+            "perStreamPrefillTps": null,
+            "decodeActive": false,
+            "prefillActive": false,
+            "kvCacheUsage": 0,
+            "requestsRunning": 0,
+            "requestsWaiting": 0,
+            "posture": { "level": "ok", "auth": "open", "scope": "local" },
+            "error": null
+          }
+        ]
+      }
+    }
+  ]
+}
