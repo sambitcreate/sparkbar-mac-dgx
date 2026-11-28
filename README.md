@@ -3,7 +3,7 @@
 A native macOS menu-bar companion for sparkDash that keeps DGX Spark and GPU-host metrics one glance away.
 
 <p align="center">
-  <img src="assets/sparkbar-hero.webp" alt="SparkBar popover showing DGX1 GPU, unified memory, and LLM monitoring" width="480" />
+  <img src="assets/sparkbar-popover.jpg" alt="SparkBar menu-bar popover showing Inkling 2 Mini and DGX Spark metrics" width="480" />
 </p>
 
 Signed releases will appear on the [Releases page](https://github.com/sambitcreate/sparkbar-mac-dgx/releases) once the Developer ID certificate and notarization credentials are configured. You can [build from source](#quick-start) now.
