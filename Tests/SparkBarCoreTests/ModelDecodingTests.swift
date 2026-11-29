@@ -19,6 +19,27 @@ struct ModelDecodingTests {
         #expect(spark.metrics?.comfy == nil)
     }
 
+    @Test func decodesSparkDash291TensorFoldSnapshot() throws {
+        let envelope = try TestFixtures.decodeEnvelope("snapshot-sparkdash-2.91-tensorfold")
+        #expect(envelope.refreshInterval == 1000)
+        #expect(envelope.sparks.count == 1)
+        #expect(envelope.hasUnreadableSparks == false)
+
+        let spark = try #require(envelope.sparks.first)
+        #expect(spark.isOnline)
+        #expect(spark.metrics?.gpu?.usage == 0)
+        #expect(spark.memoryPercentage == 74)
+
+        let model = try #require(spark.primaryLLM)
+        #expect(model.available == true)
+        #expect(model.backend == "tensorfold")
+        #expect(model.modelId == "Inkling-2-Mini")
+        #expect(model.port == 8888)
+        #expect(model.contextLength == 262144)
+        #expect(model.generationTps == 0)
+        #expect(model.posture?.scope == "local")
+    }
+
     @Test func decodesConfigurationAndSettingsFixtures() throws {
         let configurations = try JSONDecoder().decode(SparkListResponse.self, from: TestFixtures.data("sparks"))
         #expect(configurations.sparks.map(\.id) == ["dgx1"])

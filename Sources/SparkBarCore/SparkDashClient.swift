@@ -94,10 +94,13 @@ public actor SparkDashClient {
     private var running = false
     private var reconnectAttempt = 0
     private var lastPongAt: Date?
+    private var lastSnapshotAt = Date()
+    private var snapshotRevision = 0
     private let backoff: ReconnectBackoff
 
     private static let pingInterval: Duration = .seconds(15)
     private static let pongTimeout: Duration = .seconds(10)
+    private static let quietStreamInterval: Duration = .seconds(30)
 
     /// Bounds the buffer between this actor and the MainActor consumer. A
     /// server that writes frames faster than the UI drains them would otherwise
@@ -276,6 +279,7 @@ public actor SparkDashClient {
         let task = session.webSocketTask(with: endpoint.webSocketURL)
         webSocket = task
         lastPongAt = nil
+        lastSnapshotAt = Date()
         task.resume()
         reconnectAttempt = 0
         emit(.state(.connected))
@@ -284,6 +288,7 @@ public actor SparkDashClient {
             try await withThrowingTaskGroup(of: Void.self) { group in
                 group.addTask { try await self.receiveLoop(task) }
                 group.addTask { try await self.pingLoop(task) }
+                group.addTask { try await self.reconcileQuietStreamLoop() }
                 do {
                     _ = try await group.next()
                 } catch {
@@ -337,6 +342,36 @@ public actor SparkDashClient {
         lastPongAt = date
     }
 
+    /// A responsive socket can still stop delivering snapshots. sparkDash may
+    /// legitimately suppress unchanged frames, so refresh via REST after a
+    /// quiet interval rather than treating silence alone as a failed stream.
+    private func reconcileQuietStreamLoop() async throws {
+        while running && !Task.isCancelled {
+            try await Task.sleep(for: Self.quietStreamInterval)
+            guard Date().timeIntervalSince(lastSnapshotAt) >= 30 else { continue }
+            try await reconcileQuietStream()
+        }
+    }
+
+    func reconcileQuietStream() async throws {
+        let revision = snapshotRevision
+        do {
+            let result = try await testConnection()
+            let envelope = try await pollSnapshot(sparkIDs: result.sparks.map(\.id))
+            // A newer stream frame wins over an in-flight REST response.
+            guard revision == snapshotRevision else { return }
+            guard envelope.sparks.count == result.sparks.count else {
+                throw SparkDashClientError.invalidPayload
+            }
+            lastSnapshotAt = Date()
+            emit(.connectionTested(result))
+            emit(.snapshot(envelope))
+        } catch {
+            guard revision == snapshotRevision else { return }
+            throw error
+        }
+    }
+
     private func receiveLoop(_ task: URLSessionWebSocketTask) async throws {
         while running && !Task.isCancelled {
             let message = try await task.receive()
@@ -366,6 +401,8 @@ public actor SparkDashClient {
                         ? "sparkDash sent a snapshot whose Spark list was unreadable."
                         : "Ignored \(envelope.droppedSparkCount) unreadable Spark entr\(envelope.droppedSparkCount == 1 ? "y" : "ies") in a snapshot."))
                 }
+                snapshotRevision += 1
+                lastSnapshotAt = Date()
                 emit(.snapshot(envelope))
             } catch {
                 // A malformed frame should not kill a healthy stream. A valid

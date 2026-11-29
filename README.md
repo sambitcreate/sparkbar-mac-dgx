@@ -3,7 +3,7 @@
 A native macOS menu-bar companion for sparkDash that keeps DGX Spark and GPU-host metrics one glance away.
 
 <p align="center">
-  <img src="assets/sparkbar-hero.webp" alt="SparkBar popover showing DGX1 GPU, unified memory, and LLM monitoring" width="480" />
+  <img src="assets/sparkbar-popover.jpg" alt="SparkBar menu-bar popover showing Inkling 2 Mini and DGX Spark metrics" width="480" />
 </p>
 
 Signed releases will appear on the [Releases page](https://github.com/sambitcreate/sparkbar-mac-dgx/releases) once the Developer ID certificate and notarization credentials are configured. You can [build from source](#quick-start) now.
@@ -65,6 +65,8 @@ Then point SparkBar at that server: `http://localhost:5555` when it runs on the 
 
 SparkBar accepts any `http://`, `https://`, `ws://`, or `wss://` base URL; HTTP maps to WS and HTTPS maps to WSS automatically.
 
+If SparkBar connects and shows **No Sparks configured**, add the unit in sparkDash. Select **This host** when sparkDash runs on the DGX Spark itself. To show the model in SparkBar, enable LLM monitoring on the API-serving unit and add the model server's port. This setup has been verified with sparkDash 2.91.0 and TensorFold.
+
 ### Scan, Bonjour, and Tailscale
 
 Click the menu bar **Scan** title to open the popover, then tap **Scan**. Enter an optional **Known host** to check one hostname or IP, and change **Probe port** if sparkDash does not use 5555. The scan shows progress and can be stopped. LAN probing covers RFC1918 `/24` networks only — it does not sweep Tailscale CGNAT.
@@ -92,7 +94,7 @@ The smoke check exits nonzero unless REST validation and a WebSocket snapshot bo
 
 ## CI, releases, and signing
 
-- `CI` runs on pull requests and pushes to `main` on macOS 26 and minimum-supported macOS 14 runners: Swift tests, packaged app build, and bundle validation. Changes to only `.md` files skip verification.
+- `CI` runs on pull requests and pushes to `main` on macOS 26 and macOS 15 runners: Swift tests, packaged app build, and bundle validation. Changes to only `.md` files skip verification. GitHub no longer provides macOS 14 runners, so CI does not verify runtime behavior on macOS 14.
 - `Release macOS` runs on version tags (`v*`) and via manual dispatch from the Actions tab. Tag pushes publish the tagged version (`v1.2.3` ships as `1.2.3`); manual runs build `0.1.<run number>` as a `verification-only` artifact without changing the latest public release. Their appcast exercises signing and validation but has unpublished download URLs and must not be used as a live update feed.
 - Public releases require Developer ID signing and Apple notarization. The pipeline uploads a stapled DMG, ZIP update archive, EdDSA-signed Sparkle appcast, and SHA-256 checksums. It stops before publishing if any credential or notarization check fails.
 - Sparkle checks the [latest release appcast](https://github.com/sambitcreate/sparkbar-mac-dgx/releases/latest/download/appcast.xml) in signed builds. Source builds keep update checks disabled.

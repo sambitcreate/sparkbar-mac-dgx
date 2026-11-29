@@ -1,9 +1,48 @@
 import Foundation
 import Testing
-import SparkBarCore
+@testable import SparkBarCore
 
 @Suite("SparkDashClient REST behavior", .serialized)
 struct ClientTests {
+    @Test func quietStreamRefreshPublishesCurrentMetrics() async throws {
+        MockURLProtocol.handler = { request in
+            switch request.url?.path {
+            case "/api/sparks":
+                return (Self.response(status: 200), Data(#"{"sparks":[{"id":"dgx1","name":"DGX1"}]}"#.utf8))
+            case "/api/settings":
+                return (Self.response(status: 200), Data(#"{}"#.utf8))
+            case "/api/sparks/dgx1/metrics":
+                return (Self.response(status: 200), Data(#"{"id":"dgx1","name":"DGX1","online":true,"metrics":{"gpu":{"usage":42}}}"#.utf8))
+            default:
+                return (Self.response(status: 404), Data())
+            }
+        }
+        let client = SparkDashClient(endpoint: try SparkDashEndpoint("http://example.test:5555"), session: Self.session())
+        var events = await client.events().makeAsyncIterator()
+        try await client.reconcileQuietStream()
+        guard case .connectionTested = await events.next() else { Issue.record("Missing refreshed configuration"); return }
+        guard case .snapshot(let snapshot) = await events.next() else { Issue.record("Missing refreshed metrics"); return }
+        #expect(snapshot.sparks.first?.metrics?.gpu?.usage == 42)
+        await client.shutdown()
+    }
+
+    @Test func quietStreamRefreshRejectsIncompleteFleet() async throws {
+        MockURLProtocol.handler = { request in
+            switch request.url?.path {
+            case "/api/sparks":
+                return (Self.response(status: 200), Data(#"{"sparks":[{"id":"dgx1","name":"DGX1"}]}"#.utf8))
+            case "/api/settings":
+                return (Self.response(status: 200), Data(#"{}"#.utf8))
+            default:
+                return (Self.response(status: 503), Data())
+            }
+        }
+        let client = SparkDashClient(endpoint: try SparkDashEndpoint("http://example.test:5555"), session: Self.session())
+        await #expect(throws: SparkDashClientError.invalidPayload) {
+            try await client.reconcileQuietStream()
+        }
+        await client.shutdown()
+    }
     @Test func connectionTestFetchesSparksAndSettingsInParallel() async throws {
         MockURLProtocol.handler = { request in
             switch request.url?.path {

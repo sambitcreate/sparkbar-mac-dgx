@@ -103,11 +103,11 @@ jobs:
           codesign --force --sign - "$app"
           codesign --verify --deep --strict "$app"
 
-  verify-minimum-macos:
-    name: Verify macOS 14
+  verify-swift-6:
+    name: Verify macOS 15
     needs: detect
     if: needs.detect.outputs.docs-only == 'false'
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 30
     steps:
       - name: Check out source
@@ -121,8 +121,8 @@ jobs:
           sw_vers
           swift --version
 
-      - name: Run tests on minimum supported macOS
+      - name: Run tests on macOS 15
         run: swift test
 
-      - name: Build packaged app on minimum supported macOS
+      - name: Build packaged app on macOS 15
         run: ./scripts/build-app.sh
