@@ -1,8 +1,14 @@
 import AppKit
+import CryptoKit
 import Observation
 import OSLog
 import SparkBarCore
 import SwiftUI
+
+enum ConnectionSetupMode: String, CaseIterable {
+    case scan
+    case manual
+}
 
 @MainActor
 @Observable
@@ -15,7 +21,11 @@ final class AppModel {
     private(set) var serverSettings: SparkDashSettings?
     private(set) var connectionState: ConnectionState = .disconnected
     private(set) var lastSnapshotAt: Date?
-    private(set) var lastError: String?
+    /// Transport recovery must not dismiss errors from a user's settings action.
+    var lastError: String? { actionError?.message ?? transportError }
+    private var transportError: String?
+    private enum ActionErrorSource { case launchAtLogin, notificationPermission, notificationDelivery }
+    private var actionError: (source: ActionErrorSource, message: String)?
     /// Transport chatter (malformed frames, reconnect reasons). Kept separate
     /// from `lastError` so routine noise never masks the user-facing message.
     private(set) var lastDiagnostic: String?
@@ -23,6 +33,23 @@ final class AppModel {
     /// navigate to a spark's detail page. Consumed and cleared by the view.
     private(set) var focusedSparkID: String?
     private(set) var history = HistoryStore(maxSamples: 900)
+    private let historyDirectory: URL
+    private let systemServicesEnabled: Bool
+    private var currentHistoryURL: URL?
+    private var historyNeedsSave = false
+    private var lastHistorySaveAt: Date?
+    private let historyPersistence = HistoryPersistence()
+    private var historyRevision = 0
+    /// A unique save identity also rejects completions from an earlier endpoint
+    /// session, including a rapid A → B → A round trip.
+    private var historySaveID: UUID?
+
+    var connectionSetupMode: ConnectionSetupMode = .scan
+    private(set) var discoveryPhase: SparkDashDiscoveryPhase = .idle
+    private(set) var discoveryHits: [SparkDashDiscoveryHit] = []
+    private(set) var discoveryError: String?
+    private(set) var discoveryProgress: SparkDashScanProgress?
+    private(set) var pendingInsecureEndpoint: SparkDashEndpoint?
 
     var selectedSparkID: String? {
         didSet {
@@ -36,6 +63,10 @@ final class AppModel {
     private var eventTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
     private var historyTask: Task<Void, Never>?
+    private var scanTask: Task<Void, Never>?
+    /// Incremented on start/stop so a cancelled scan cannot clobber a newer one.
+    private var scanSession = 0
+    private let scanner = SparkDashScanner()
     private var alertEngine: AlertEngine
     /// Retains Sparks that a single snapshot omitted, so one failed metrics
     /// request cannot remove a machine from the dashboard.
@@ -43,22 +74,47 @@ final class AppModel {
     /// Identifies the current polling loop. A cancelled loop must not clear the
     /// handle of a newer one that replaced it.
     private var pollGeneration = 0
-    let launchAtLoginService = LaunchAtLoginService()
+    let launchAtLoginService: LaunchAtLoginService
     let notificationService = NotificationService()
-    private var isStopping = false
 
     /// sparkDash skips broadcasting an unchanged snapshot, so a Spark sitting
     /// idle produces no frames. Sampling on an independent timer keeps the
     /// history continuous instead of only recording changes.
     private static let historySampleInterval: Duration = .seconds(2)
 
-    init(defaults: UserDefaults = .standard) {
+    init(
+        defaults: UserDefaults = .standard,
+        historyDirectory: URL? = nil,
+        systemServicesEnabled: Bool = true,
+        launchAtLoginService: LaunchAtLoginService = LaunchAtLoginService()
+    ) {
         settings = SettingsStore(defaults: defaults)
+        self.systemServicesEnabled = systemServicesEnabled
+        self.launchAtLoginService = launchAtLoginService
+        self.historyDirectory = historyDirectory
+            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("SparkBar", isDirectory: true)
         selectedSparkID = settings.selectedSparkID
         alertEngine = AlertEngine(
             thresholds: settings.alertThresholds,
             cooldown: settings.alertCooldownMinutes * 60
         )
+    }
+
+    private var usableEndpointString: String? {
+        if let last = settings.lastSuccessfulEndpoint?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !last.isEmpty {
+            return last
+        }
+        let draft = settings.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !draft.isEmpty else { return nil }
+        return draft
+    }
+
+    private func recordSuccessfulEndpoint() {
+        guard let endpoint = currentEndpoint?.displayString else { return }
+        settings.lastSuccessfulEndpoint = endpoint
+        settings.persist()
     }
 
     var isConnected: Bool { connectionState.isLive }
@@ -96,22 +152,26 @@ final class AppModel {
     var onlineCount: Int { snapshots.filter(\.isOnline).count }
 
     func start() {
-        guard !isStopping else { return }
         logger.info("Starting SparkBar")
-        guard let endpoint = try? SparkDashEndpoint(settings.endpoint), !settings.endpoint.isEmpty else {
+        if systemServicesEnabled {
+            notificationService.activate()
+            do {
+                try launchAtLoginService.apply(desired: settings.launchAtLogin)
+                clearActionError(.launchAtLogin)
+            } catch {
+                actionError = (.launchAtLogin, "Launch at login could not be configured: \(error.localizedDescription)")
+            }
+        }
+        guard let raw = usableEndpointString,
+              let endpoint = try? SparkDashEndpoint(raw) else {
             logger.info("No endpoint configured yet; waiting for input from the connection view")
             return
         }
         connect(to: endpoint)
-        do {
-            try launchAtLoginService.apply(desired: settings.launchAtLogin)
-        } catch {
-            lastError = "Launch at login could not be configured: \(error.localizedDescription)"
-        }
     }
 
     func stop() {
-        isStopping = true
+        persistHistory(force: true)
         eventTask?.cancel()
         stopPollingFallback()
         stopHistorySampling()
@@ -132,13 +192,18 @@ final class AppModel {
             connect(to: endpoint)
         } catch {
             connectionState = .failed(error.localizedDescription)
-            lastError = error.localizedDescription
+            transportError = error.localizedDescription
             logger.error("Endpoint validation failed: \(error.localizedDescription, privacy: .public)")
         }
     }
 
     func connect(to endpoint: SparkDashEndpoint) {
-        isStopping = false
+        if endpoint.shouldWarnAboutInsecureRemote,
+           settings.approvedInsecureEndpoint != endpoint.displayString {
+            pendingInsecureEndpoint = endpoint
+            return
+        }
+        pendingInsecureEndpoint = nil
         eventTask?.cancel()
         stopPollingFallback()
         if let oldClient = client {
@@ -146,6 +211,9 @@ final class AppModel {
         }
 
         let endpointChanged = currentEndpoint != endpoint
+        if endpointChanged {
+            persistHistory(force: true)
+        }
         currentEndpoint = endpoint
         settings.endpoint = endpoint.displayString
         settings.persist()
@@ -154,12 +222,20 @@ final class AppModel {
             configuredSparks = []
             serverSettings = nil
             lastSnapshotAt = nil
-            // A different sparkDash describes different machines, so the
-            // accumulated chart no longer applies to anything.
-            history = HistoryStore(maxSamples: 900)
+            let historyURL = historyFileURL(for: endpoint)
+            currentHistoryURL = historyURL
+            do {
+                history = try HistoryStore.load(from: historyURL, maxSamples: 900)
+            } catch {
+                history = HistoryStore(maxSamples: 900)
+                logger.error("History could not be loaded: \(error.localizedDescription, privacy: .public)")
+            }
+            historyNeedsSave = false
+            historySaveID = nil
+            lastHistorySaveAt = nil
             fleetMerger.reset()
         }
-        lastError = nil
+        transportError = nil
         startHistorySampling()
 
         let newClient = SparkDashClient(endpoint: endpoint)
@@ -169,10 +245,23 @@ final class AppModel {
             let events = await newClient.events()
             for await event in events {
                 guard !Task.isCancelled else { break }
+                guard self?.client === newClient else { break }
                 self?.handle(event)
             }
         }
         Task { await newClient.start() }
+    }
+
+    func confirmPendingInsecureConnection() {
+        guard let endpoint = pendingInsecureEndpoint else { return }
+        settings.approvedInsecureEndpoint = endpoint.displayString
+        settings.persist()
+        pendingInsecureEndpoint = nil
+        connect(to: endpoint)
+    }
+
+    func cancelPendingInsecureConnection() {
+        pendingInsecureEndpoint = nil
     }
 
     func reconnect() {
@@ -183,6 +272,7 @@ final class AppModel {
         switch event {
         case .state(let state):
             connectionState = state
+            recordHistoryConnectivity()
             logger.info("Connection state: \(state.shortLabel, privacy: .public)")
             switch state {
             case .apiReachableLiveStreamUnavailable:
@@ -193,19 +283,23 @@ final class AppModel {
                 break
             }
             if case .failed(let message) = state {
-                lastError = message
+                transportError = message
             }
         case .connectionTested(let result):
+            guard result.endpoint == currentEndpoint else { return }
             configuredSparks = result.sparks
             serverSettings = result.settings
+            recordSuccessfulEndpoint()
             logger.info("REST connection succeeded with \(result.sparkCount) Spark(s)")
         case .snapshot(let envelope):
             connectionState = .connected
+            recordHistoryConnectivity()
+            recordSuccessfulEndpoint()
             logger.info("Received snapshot with \(envelope.sparks.count) Spark(s)")
             applySnapshot(envelope)
         case .diagnostic(let message):
             lastDiagnostic = message
-            logger.error("Transport diagnostic: \(message, privacy: .public)")
+            logger.info("Transport diagnostic: \(message, privacy: .public)")
         }
     }
 
@@ -228,11 +322,16 @@ final class AppModel {
     func setLaunchAtLogin(_ enabled: Bool) {
         do {
             try launchAtLoginService.apply(desired: enabled)
+            clearActionError(.launchAtLogin)
             settings.launchAtLogin = enabled
             settings.persist()
         } catch {
-            lastError = "Launch at login could not be configured: \(error.localizedDescription)"
+            actionError = (.launchAtLogin, "Launch at login could not be configured: \(error.localizedDescription)")
         }
+    }
+
+    private func clearActionError(_ source: ActionErrorSource) {
+        if actionError?.source == source { actionError = nil }
     }
 
     func setNotificationsEnabled(_ enabled: Bool) {
@@ -241,13 +340,17 @@ final class AppModel {
                 let granted = await notificationService.requestPermission()
                 settings.showNotifications = granted
                 settings.persist()
-                if !granted {
-                    lastError = "Notification permission was not granted."
+                if granted {
+                    clearActionError(.notificationPermission)
+                } else {
+                    actionError = (.notificationPermission, "Notification permission was not granted.")
                 }
             }
         } else {
             settings.showNotifications = false
             settings.persist()
+            clearActionError(.notificationPermission)
+            clearActionError(.notificationDelivery)
         }
     }
 
@@ -259,6 +362,7 @@ final class AppModel {
         eventTask = nil
         stopPollingFallback()
         stopHistorySampling()
+        persistHistory(force: true)
         if let client {
             Task { await client.shutdown() }
         }
@@ -267,27 +371,170 @@ final class AppModel {
     }
 
     func wake() {
+        guard let raw = usableEndpointString,
+              let endpoint = try? SparkDashEndpoint(raw) else {
+            return
+        }
+        connect(to: endpoint)
+    }
+
+    func startNetworkScan() {
+        scanSession += 1
+        let session = scanSession
+        scanTask?.cancel()
+        scanTask = nil
+        discoveryPhase = .scanning
+        discoveryHits = []
+        discoveryError = nil
+        discoveryProgress = nil
+        logger.info("Starting sparkDash scan lan=\(self.settings.scanLAN) bonjour=\(self.settings.scanBonjour) tailscale=\(self.settings.scanTailscaleLocalAPI)")
+        let port = (1...65535).contains(settings.scanPort) ? UInt16(settings.scanPort) : 5555
+        let options = SparkDashScanOptions(
+            probeLAN: settings.scanLAN,
+            bonjour: settings.scanBonjour,
+            tailscaleLocalAPI: settings.scanTailscaleLocalAPI,
+            port: port,
+            knownHost: settings.scanKnownHost.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        )
+        scanTask = Task { [weak self, scanner, options] in
+            await scanner.cancel()
+            guard let self, session == self.scanSession else { return }
+            let result = await scanner.scan(options) { [weak self] progress in
+                Task { @MainActor [weak self] in
+                    guard let self, session == self.scanSession else { return }
+                    self.discoveryProgress = progress
+                }
+            }
+            await MainActor.run {
+                guard session == self.scanSession else { return }
+                switch result {
+                case .success(let hits):
+                    discoveryPhase = .completed
+                    discoveryHits = hits
+                case .failure(let error):
+                    if error as? SparkDashDiscoveryError == .cancelled {
+                        discoveryPhase = .idle
+                    } else {
+                        discoveryPhase = .failed
+                        discoveryError = error.localizedDescription
+                    }
+                }
+                scanTask = nil
+            }
+        }
+    }
+
+    func stopNetworkScan() {
+        scanSession += 1
+        scanTask?.cancel()
+        scanTask = nil
+        if discoveryPhase == .scanning {
+            discoveryPhase = .idle
+        }
+        discoveryProgress = nil
+        Task { await scanner.cancel() }
+    }
+
+    func connectToDiscoveryHit(_ hit: SparkDashDiscoveryHit) {
+        stopNetworkScan()
+        settings.endpoint = hit.displayURL
         connectFromSettings()
     }
 
+    func fillEndpointFromLastSuccessIfEmpty() {
+        let draft = settings.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard draft.isEmpty,
+              let last = settings.lastSuccessfulEndpoint?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !last.isEmpty else {
+            return
+        }
+        settings.endpoint = last
+    }
+
+    func openConnectionScan() {
+        connectionSetupMode = .scan
+        startNetworkScan()
+    }
+
     func openSparkDash() {
-        guard let endpoint = try? SparkDashEndpoint(settings.endpoint) else { return }
+        guard let raw = usableEndpointString ?? settings.endpoint.nilIfEmpty,
+              let endpoint = try? SparkDashEndpoint(raw) else { return }
         NSWorkspace.shared.open(endpoint.apiBaseURL)
     }
 
     func openSparkDashRepository() {
-        guard let url = URL(string: "https://github.com/MiaAI-Lab/sparkDash") else { return }
+        guard let url = ProjectLinks.sparkDashRepository else { return }
         NSWorkspace.shared.open(url)
     }
 
     func openSparkBarRepository() {
-        guard let url = URL(string: "https://github.com/sambitcreate/sparkbar-mac-dgx") else { return }
+        guard let url = ProjectLinks.sparkBarRepository else { return }
         NSWorkspace.shared.open(url)
     }
 
     func sampleHistory() {
         guard !snapshots.isEmpty else { return }
         history.sample(snapshots)
+        historyRevision += 1
+        historyNeedsSave = true
+        persistHistory(force: false)
+    }
+
+    private func historyFileURL(for endpoint: SparkDashEndpoint) -> URL {
+        let digest = SHA256.hash(data: Data(endpoint.displayString.utf8))
+        let identifier = digest.map { String(format: "%02x", $0) }.joined()
+        return historyDirectory.appendingPathComponent("\(identifier).json")
+    }
+
+    private func recordHistoryConnectivity() {
+        let before = history.outages
+        history.recordConnectivity(isConnected: isReceivingData)
+        if history.outages != before {
+            historyRevision += 1
+            historyNeedsSave = true
+            persistHistory(force: false)
+        }
+    }
+
+    private func persistHistory(force: Bool) {
+        guard historyNeedsSave, let url = currentHistoryURL else { return }
+        if force {
+            // Invalidate background callbacks before draining the serial queue.
+            // Endpoint changes can then immediately reload their own latest file.
+            historySaveID = nil
+            do {
+                try historyPersistence.saveAndWait(history, to: url)
+                historyNeedsSave = false
+                lastHistorySaveAt = .now
+            } catch {
+                logger.error("History could not be saved: \(error.localizedDescription, privacy: .public)")
+            }
+            return
+        }
+
+        guard historySaveID == nil else { return }
+        if let lastHistorySaveAt, Date.now.timeIntervalSince(lastHistorySaveAt) < 30 {
+            return
+        }
+        let saveID = UUID()
+        let revision = historyRevision
+        historySaveID = saveID
+        historyPersistence.save(history, to: url) { [weak self] result in
+            Task { @MainActor [weak self] in
+                guard let self, self.historySaveID == saveID else { return }
+                self.historySaveID = nil
+                switch result {
+                case .success:
+                    // A new sample may have arrived while encoding this value.
+                    if self.historyRevision == revision {
+                        self.historyNeedsSave = false
+                    }
+                    self.lastHistorySaveAt = .now
+                case .failure(let error):
+                    self.logger.error("History could not be saved: \(error.localizedDescription, privacy: .public)")
+                }
+            }
+        }
     }
 
     private func startHistorySampling() {
@@ -324,7 +571,7 @@ final class AppModel {
             snapshots = merged
         }
         lastSnapshotAt = .now
-        lastError = nil
+        transportError = nil
         // Only auto-pick when nothing is selected; never clobber the
         // user's explicit choice when a spark briefly leaves the list.
         if selectedSparkID == nil {
@@ -333,10 +580,12 @@ final class AppModel {
         alertEngine.thresholds = settings.alertThresholds
         alertEngine.cooldown = settings.alertCooldownMinutes * 60
         let events = alertEngine.evaluate(snapshots: snapshots, temperatureUnit: effectiveTemperatureUnit)
-        if settings.showNotifications {
+        if settings.showNotifications, !events.isEmpty {
             Task { @MainActor in
                 if let failure = await notificationService.deliver(events) {
-                    lastError = failure
+                    actionError = (.notificationDelivery, failure)
+                } else {
+                    clearActionError(.notificationDelivery)
                 }
             }
         }
@@ -390,6 +639,13 @@ final class AppModel {
     }
 }
 
+private extension String {
+    var nilIfEmpty: String? {
+        let trimmed = trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+}
+
 @MainActor
 @Observable
 final class SettingsStore {
@@ -397,6 +653,7 @@ final class SettingsStore {
     private let key = "com.sparkbar.settings.v1"
 
     var endpoint: String
+    var lastSuccessfulEndpoint: String?
     var displayMetric: DisplayMetric
     var sourceMode: SparkSourceMode
     var selectedSparkID: String?
@@ -407,11 +664,18 @@ final class SettingsStore {
     var temperatureThreshold: Double
     var memoryThreshold: Double
     var alertCooldownMinutes: Double
+    var scanLAN: Bool
+    var scanBonjour: Bool
+    var scanTailscaleLocalAPI: Bool
+    var scanPort: Int
+    var scanKnownHost: String
+    var approvedInsecureEndpoint: String?
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         let saved = defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(PersistedSettings.self, from: $0) }
         endpoint = saved?.endpoint ?? ""
+        lastSuccessfulEndpoint = saved?.lastSuccessfulEndpoint
         displayMetric = saved?.displayMetric ?? .gpuUtilization
         sourceMode = saved?.sourceMode ?? .auto
         selectedSparkID = saved?.selectedSparkID
@@ -422,6 +686,12 @@ final class SettingsStore {
         temperatureThreshold = saved?.temperatureThreshold ?? 85
         memoryThreshold = saved?.memoryThreshold ?? 85
         alertCooldownMinutes = saved?.alertCooldownMinutes ?? 15
+        scanLAN = saved?.scanLAN ?? true
+        scanBonjour = saved?.scanBonjour ?? false
+        scanTailscaleLocalAPI = saved?.scanTailscaleLocalAPI ?? false
+        scanPort = saved?.scanPort.flatMap { (1...65535).contains($0) ? $0 : nil } ?? 5555
+        scanKnownHost = saved?.scanKnownHost ?? ""
+        approvedInsecureEndpoint = saved?.approvedInsecureEndpoint
     }
 
     var alertThresholds: AlertThresholds {
@@ -431,6 +701,7 @@ final class SettingsStore {
     func persist() {
         let value = PersistedSettings(
             endpoint: endpoint,
+            lastSuccessfulEndpoint: lastSuccessfulEndpoint,
             displayMetric: displayMetric,
             sourceMode: sourceMode,
             selectedSparkID: selectedSparkID,
@@ -440,7 +711,13 @@ final class SettingsStore {
             showNotifications: showNotifications,
             temperatureThreshold: temperatureThreshold,
             memoryThreshold: memoryThreshold,
-            alertCooldownMinutes: alertCooldownMinutes
+            alertCooldownMinutes: alertCooldownMinutes,
+            scanLAN: scanLAN,
+            scanBonjour: scanBonjour,
+            scanTailscaleLocalAPI: scanTailscaleLocalAPI,
+            scanPort: scanPort,
+            scanKnownHost: scanKnownHost,
+            approvedInsecureEndpoint: approvedInsecureEndpoint
         )
         guard let data = try? JSONEncoder().encode(value) else { return }
         defaults.set(data, forKey: key)
@@ -448,6 +725,7 @@ final class SettingsStore {
 
     private struct PersistedSettings: Codable {
         let endpoint: String
+        let lastSuccessfulEndpoint: String?
         let displayMetric: DisplayMetric
         let sourceMode: SparkSourceMode
         let selectedSparkID: String?
@@ -458,5 +736,11 @@ final class SettingsStore {
         let temperatureThreshold: Double
         let memoryThreshold: Double
         let alertCooldownMinutes: Double
+        var scanLAN: Bool?
+        var scanBonjour: Bool?
+        var scanTailscaleLocalAPI: Bool?
+        var scanPort: Int?
+        var scanKnownHost: String?
+        var approvedInsecureEndpoint: String?
     }
 }

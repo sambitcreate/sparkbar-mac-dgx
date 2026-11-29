@@ -12,6 +12,9 @@ let package = Package(
         .executable(name: "SparkBar", targets: ["SparkBar"]),
         .executable(name: "SparkBarSmoke", targets: ["SparkBarSmoke"])
     ],
+    dependencies: [
+        .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.10.0")
+    ],
     targets: [
         .target(
             name: "SparkBarCore",
@@ -19,8 +22,12 @@ let package = Package(
         ),
         .executableTarget(
             name: "SparkBar",
-            dependencies: ["SparkBarCore"],
-            path: "Sources/SparkBar"
+            dependencies: ["SparkBarCore", .product(name: "Sparkle", package: "Sparkle")],
+            path: "Sources/SparkBar",
+            resources: [.process("Resources")],
+            linkerSettings: [
+                .unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])
+            ]
         ),
         .executableTarget(
             name: "SparkBarSmoke",
@@ -32,6 +39,17 @@ let package = Package(
             dependencies: ["SparkBarCore"],
             path: "Tests/SparkBarCoreTests",
             resources: [.process("Fixtures")]
+        ),
+        .testTarget(
+            name: "SparkBarAppTests",
+            dependencies: ["SparkBar", "SparkBarCore"],
+            path: "Tests/SparkBarAppTests",
+            linkerSettings: [
+                // SwiftPM can put binary frameworks beside the .xctest bundle
+                // instead of in PackageFrameworks. Anchor to the test image,
+                // not the external xctest host or a machine-specific build path.
+                .unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@loader_path/../../.."])
+            ]
         )
     ]
 )
