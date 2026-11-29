@@ -19,13 +19,20 @@ struct SparkBarApp {
 
 @MainActor
 final class AppCoordinator {
-    let model = AppModel()
+    let model: AppModel
     private var statusItemController: StatusItemController?
     private var settingsWindowController: NSWindowController?
     private let sleepWakeMonitor = SleepWakeMonitor()
+    private let updateService = UpdateService()
     private var didStart = false
     // Retained for the process lifetime; the coordinator never deinitializes.
     private var terminationObserver: NSObjectProtocol?
+
+    init() {
+        // Swift 6.0.3 crashes lowering this actor-isolated call as a stored
+        // property default. Keep initialization in the main-actor initializer.
+        model = AppModel()
+    }
 
     func start() {
         guard !didStart else { return }
@@ -40,7 +47,8 @@ final class AppCoordinator {
             return
         }
 
-        statusItemController = StatusItemController(model: model, openSettings: { [weak self] in
+        updateService.start()
+        statusItemController = StatusItemController(model: model, updateService: updateService, openSettings: { [weak self] in
             self?.openSettings()
         })
         sleepWakeMonitor.start(
@@ -56,7 +64,9 @@ final class AppCoordinator {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.model.stop() }
+            // Termination does not wait for a newly scheduled Task. This
+            // observer runs on .main, so flush history before returning.
+            MainActor.assumeIsolated { self?.model.stop() }
         }
         model.start()
 

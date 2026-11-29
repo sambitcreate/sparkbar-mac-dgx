@@ -2,23 +2,30 @@ import AppKit
 import Charts
 import SparkBarCore
 import SwiftUI
+import UniformTypeIdentifiers
 struct SparkDetailView: View {
     let snapshot: SparkSnapshot
     let isServerLive: Bool
     let isPolling: Bool
     let temperatureUnit: TemperatureUnit
     let history: [MetricHistoryPoint]
+    let archivedHistory: [MetricHistoryPoint]
+    let outages: [HistoryOutage]
+    @State private var selectedTab = DetailTab.metrics
+
+    private enum DetailTab: String, CaseIterable { case metrics = "Metrics", history = "History" }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             DetailHeader(snapshot: snapshot, isServerLive: isServerLive, isPolling: isPolling)
+            SparkSegmentedControl(options: DetailTab.allCases, selection: $selectedTab) { $0.rawValue }
+                .accessibilityLabel("Node details")
+            if selectedTab == .metrics {
             if snapshot.isOnline {
                 GPUCard(snapshot: snapshot, temperatureUnit: temperatureUnit)
+                RecentGPUChart(history: history)
                 MemoryCard(snapshot: snapshot)
                 SystemSummary(snapshot: snapshot, temperatureUnit: temperatureUnit)
-                if !history.isEmpty {
-                    HistoryChart(history: history)
-                }
                 if let llms = snapshot.metrics?.llm, !llms.isEmpty {
                     SectionTitle("LLM Monitoring", systemImage: "text.bubble")
                     ForEach(llmEntries(llms: llms, snapshot: snapshot)) { entry in
@@ -46,6 +53,15 @@ struct SparkDetailView: View {
             } else {
                 OfflineCard()
             }
+            }
+            if selectedTab == .history {
+                HistoryChart(
+                    sparkName: snapshot.name,
+                    history: history,
+                    archive: archivedHistory,
+                    outages: outages
+                )
+            }
         }
     }
 
@@ -55,6 +71,45 @@ struct SparkDetailView: View {
             let port = metrics.port ?? configuredPort ?? snapshot.llmPort
             return LLMEntry(id: "\(metrics.id)#\(port.map(String.init) ?? String(index))", metrics: metrics, port: port)
         }
+    }
+}
+
+private struct RecentGPUChart: View {
+    let history: [MetricHistoryPoint]
+    @Environment(\.sparkTheme) private var theme
+    private var points: [MetricHistoryPoint] {
+        history.filter { $0.date >= .now.addingTimeInterval(-5 * 60) }
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("GPU activity").font(.subheadline.weight(.semibold))
+                Spacer()
+                Text("Last 5 minutes").font(.system(size: 10)).foregroundStyle(theme.secondaryText)
+            }
+            if points.contains(where: { $0.gpuUsage != nil }) {
+                Chart(points) { point in
+                    if let usage = point.gpuUsage {
+                        LineMark(x: .value("Time", point.date), y: .value("GPU", usage))
+                            .foregroundStyle(theme.primary)
+                    }
+                }
+                .chartYScale(domain: 0...100)
+                .chartXAxis(.hidden)
+                .chartYAxis { AxisMarks(values: [0, 50, 100]) }
+                .frame(height: 95)
+                .accessibilityLabel("GPU utilization over the last five minutes")
+                HStack {
+                    if let first = points.first { Text(first.date, format: .dateTime.hour().minute()) }
+                    Spacer()
+                    if let last = points.last { Text(last.date, format: .dateTime.hour().minute()) }
+                }
+                .font(.system(size: 9)).foregroundStyle(theme.secondaryText)
+            } else {
+                Text("Waiting for GPU samples").font(.caption).foregroundStyle(theme.secondaryText)
+            }
+        }
+        .metricCard()
     }
 }
 
@@ -94,7 +149,7 @@ private struct DetailHeader: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else if snapshot.role == "worker" {
-                Label("Worker node · \(snapshot.workerLabel ?? "no label")", systemImage: "square.3.layers.3d")
+                Label(snapshot.workerLabel.map { "Worker node · \($0)" } ?? "Worker node", systemImage: "square.3.layers.3d")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -111,6 +166,7 @@ private struct DetailHeader: View {
 }
 
 private struct GPUCard: View {
+    @Environment(\.sparkTheme) private var theme
     let snapshot: SparkSnapshot
     let temperatureUnit: TemperatureUnit
 
@@ -126,7 +182,7 @@ private struct GPUCard: View {
             }
             if let usage = gpu?.usage {
                 ProgressView(value: usage / 100)
-                    .tint(.accentColor)
+                    .tint(theme.primary)
             }
             HStack(spacing: 0) {
                 MetricPair(label: "Temperature", value: MetricFormatter.temperature(gpu?.temperature, unit: temperatureUnit))
@@ -157,6 +213,7 @@ private struct GPUCard: View {
 }
 
 private struct MemoryCard: View {
+    @Environment(\.sparkTheme) private var theme
     let snapshot: SparkSnapshot
 
     var body: some View {
@@ -210,7 +267,7 @@ private struct MemoryCard: View {
                     .font(.headline.monospacedDigit())
             }
             if let percentage = vram?.percentage {
-                ProgressView(value: percentage / 100)
+                ProgressView(value: percentage / 100).tint(theme.memory)
             }
             Text("\(MetricFormatter.memory(vram?.available)) available")
                 .font(.caption)
@@ -223,7 +280,7 @@ private struct MemoryCard: View {
         switch risk?.lowercased() {
         case "high", "critical": return .orange
         case "medium": return .yellow
-        default: return .accentColor
+        default: return theme.memory
         }
     }
 }
@@ -553,7 +610,22 @@ private struct SectionTitle: View {
 }
 
 private struct HistoryChart: View {
+    @Environment(\.sparkTheme) private var theme
+    let sparkName: String
     let history: [MetricHistoryPoint]
+    let archive: [MetricHistoryPoint]
+    let outages: [HistoryOutage]
+
+    @State private var range: Range = .recent
+    @State private var exportError: String?
+
+    private enum Range: String, CaseIterable, Identifiable {
+        case recent = "30 minutes"
+        case day = "24 hours"
+        case week = "7 days"
+
+        var id: String { rawValue }
+    }
 
     /// The store keeps up to 900 samples per spark; rendering every point of
     /// both series on each snapshot is wasted work in a 120 pt chart.
@@ -561,35 +633,106 @@ private struct HistoryChart: View {
     /// range stays truthful.
     private static let renderLimit = 240
 
+    private var selectedPoints: [MetricHistoryPoint] {
+        switch range {
+        case .recent: history
+        case .day: archive.filter { $0.date >= .now.addingTimeInterval(-24 * 60 * 60) }
+        case .week: archive
+        }
+    }
+
     private var renderPoints: [MetricHistoryPoint] {
-        guard history.count > Self.renderLimit else { return history }
-        let step = Double(history.count - 1) / Double(Self.renderLimit - 1)
-        return (0..<Self.renderLimit).map { history[Int((Double($0) * step).rounded())] }
+        let points = selectedPoints
+        guard points.count > Self.renderLimit else { return points }
+        let step = Double(points.count - 1) / Double(Self.renderLimit - 1)
+        return (0..<Self.renderLimit).map { points[Int((Double($0) * step).rounded())] }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            SectionTitle("Recent history", systemImage: "chart.xyaxis.line")
-            Chart(renderPoints) { point in
-                if let gpu = point.gpuUsage {
-                    LineMark(x: .value("Time", point.date), y: .value("Value", gpu))
-                        .foregroundStyle(by: .value("Metric", "GPU"))
+            HStack {
+                SectionTitle("History", systemImage: "chart.xyaxis.line")
+                Spacer()
+                Menu(range.rawValue) {
+                    ForEach(Range.allCases) { option in
+                        Button(option.rawValue) { range = option }
+                    }
                 }
-                if let memory = point.memoryPercentage {
-                    LineMark(x: .value("Time", point.date), y: .value("Value", memory))
-                        .foregroundStyle(by: .value("Metric", "Memory"))
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                Button {
+                    exportHistory()
+                } label: {
+                    Image(systemName: "square.and.arrow.up")
+                }
+                .buttonStyle(.borderless)
+                .help("Export history as CSV")
+            }
+            if renderPoints.isEmpty {
+                Text("No samples in this range yet")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 120)
+            } else {
+                Chart(renderPoints) { point in
+                    if let gpu = point.gpuUsage {
+                        LineMark(x: .value("Time", point.date), y: .value("Value", gpu))
+                            .foregroundStyle(by: .value("Metric", "GPU"))
+                    }
+                    if let memory = point.memoryPercentage {
+                        LineMark(x: .value("Time", point.date), y: .value("Value", memory))
+                            .foregroundStyle(by: .value("Metric", "Memory"))
+                    }
+                }
+                .chartYScale(domain: 0...100)
+                .chartForegroundStyleScale(["GPU": theme.primary, "Memory": theme.memory])
+                .chartLegend(position: .top, alignment: .leading)
+                .chartXAxis {
+                    AxisMarks(values: .automatic(desiredCount: 3))
+                }
+                .frame(height: 120)
+                .accessibilityLabel("GPU and memory history chart")
+            }
+            if !outages.isEmpty {
+                Text("Recent connection outages")
+                    .font(.caption.weight(.semibold))
+                ForEach(outages.suffix(3).reversed()) { outage in
+                    Text(outageText(outage))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
             }
-            .chartYScale(domain: 0...100)
-            .chartForegroundStyleScale(["GPU": .blue, "Memory": .orange])
-            .chartLegend(position: .top, alignment: .leading)
-            .chartXAxis {
-                AxisMarks(values: .automatic(desiredCount: 3))
-            }
-            .frame(height: 120)
-            .accessibilityLabel("GPU and memory history chart")
         }
         .metricCard()
+        .alert("Could not export history", isPresented: Binding(
+            get: { exportError != nil },
+            set: { if !$0 { exportError = nil } }
+        )) {
+            Button("OK") { exportError = nil }
+        } message: {
+            Text(exportError ?? "Unknown error")
+        }
+    }
+
+    private func outageText(_ outage: HistoryOutage) -> String {
+        let start = outage.start.formatted(date: .abbreviated, time: .shortened)
+        guard let end = outage.end else { return "Since \(start)" }
+        let duration = Duration.seconds(end.timeIntervalSince(outage.start))
+        return "\(start) · \(duration.formatted())"
+    }
+
+    private func exportHistory() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.commaSeparatedText]
+        let safeName = sparkName.replacingOccurrences(of: "/", with: "-")
+        panel.nameFieldStringValue = "\(safeName)-history.csv"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let csv = HistoryStore.exportCSV(recent: history, archive: archive, outages: outages)
+        do {
+            try csv.write(to: url, atomically: true, encoding: .utf8)
+        } catch {
+            exportError = error.localizedDescription
+        }
     }
 }
 
@@ -701,8 +844,7 @@ private struct SmallMetricCard: View {
             Text(detail).font(.caption2).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.7)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(10)
-        .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 10))
+        .padding(.vertical, 10)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(title), \(value), \(detail)")
     }
@@ -710,7 +852,15 @@ private struct SmallMetricCard: View {
 
 private extension View {
     func metricCard() -> some View {
-        padding(12)
-            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
+        modifier(MetricSectionModifier())
+    }
+}
+
+private struct MetricSectionModifier: ViewModifier {
+    @Environment(\.sparkTheme) private var theme
+    func body(content: Content) -> some View {
+        content.padding(.vertical, 12).overlay(alignment: .bottom) {
+            Rectangle().fill(theme.hairline).frame(height: 1)
+        }
     }
 }
