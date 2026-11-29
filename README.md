@@ -94,7 +94,7 @@ The smoke check exits nonzero unless REST validation and a WebSocket snapshot bo
 
 ## CI, releases, and signing
 
-- `CI` runs on pull requests and pushes to `main` on macOS 26 and minimum-supported macOS 14 runners: Swift tests, packaged app build, and bundle validation. Changes to only `.md` files skip verification.
+- `CI` runs on pull requests and pushes to `main` on macOS 26 and macOS 15 runners: Swift tests, packaged app build, and bundle validation. Changes to only `.md` files skip verification. GitHub no longer provides macOS 14 runners, so CI does not verify runtime behavior on macOS 14.
 - `Release macOS` runs on version tags (`v*`) and via manual dispatch from the Actions tab. Tag pushes publish the tagged version (`v1.2.3` ships as `1.2.3`); manual runs build `0.1.<run number>` as a `verification-only` artifact without changing the latest public release. Their appcast exercises signing and validation but has unpublished download URLs and must not be used as a live update feed.
 - Public releases require Developer ID signing and Apple notarization. The pipeline uploads a stapled DMG, ZIP update archive, EdDSA-signed Sparkle appcast, and SHA-256 checksums. It stops before publishing if any credential or notarization check fails.
 - Sparkle checks the [latest release appcast](https://github.com/sambitcreate/sparkbar-mac-dgx/releases/latest/download/appcast.xml) in signed builds. Source builds keep update checks disabled.
